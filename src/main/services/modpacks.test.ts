@@ -8,7 +8,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModpackProgress } from "@shared/launcher";
 import { createLogger } from "../core/logger";
 import { createDownloader } from "../minecraft/downloader";
@@ -110,7 +110,7 @@ async function setup() {
     changed: () => undefined,
     logger: createLogger({ console: false }),
   });
-  return { service, profiles, fake, v1, synced, progress };
+  return { service, profiles, fake, v1, v2, synced, progress };
 }
 
 describe("mod pack service", () => {
@@ -233,6 +233,37 @@ describe("mod pack service", () => {
     expect(
       (await readdir(paths.profilesDir)).filter((n) => n.startsWith(".")),
     ).toEqual([]);
+  });
+
+  it("restores the manifest and files when updating the profile record fails", async () => {
+    const { service, profiles, v1, v2 } = await setup();
+    const preview = await service.inspectFile(v1);
+    const { id } = await service.importPack({
+      token: preview.token,
+      name: "P",
+      skip: [],
+    });
+    const oldManifest = await readManifest(paths, id);
+    const next = await service.inspectFile(v2);
+    const plan = await service.planUpdate({ profileId: id, token: next.token });
+    const failure = new Error("could not write profile");
+    vi.spyOn(profiles, "setPack").mockRejectedValueOnce(failure);
+    await expect(service.applyUpdate({ token: plan.token })).rejects.toBe(
+      failure,
+    );
+    expect(await readManifest(paths, id)).toEqual(oldManifest);
+    expect((await profiles.get(id))?.modpack?.versionNumber).toBe("1.0.0");
+    const game = paths.gameDir(id);
+    expect(await readFile(join(game, "mods", "a.jar"), "utf8")).toBe("a1");
+    expect(await readFile(join(game, "mods", "map.jar"), "utf8")).toBe("map");
+    expect(await readFile(join(game, "config", "a.json"), "utf8")).toBe("v1");
+    const retry = await service.inspectFile(v2);
+    const retryPlan = await service.planUpdate({
+      profileId: id,
+      token: retry.token,
+    });
+    await service.applyUpdate({ token: retryPlan.token });
+    expect((await readManifest(paths, id))?.versionNumber).toBe("2.0.0");
   });
 
   it("gives a duplicate the pack record and the pack's config files", async () => {

@@ -133,6 +133,71 @@ describe("planUpdate", () => {
 });
 
 describe("applyUpdate", () => {
+  it("restores replaced and removed files and clears additions if commit fails", async () => {
+    const { deps, v2, manifest } = await setup();
+    const plan = await planUpdate({
+      file: v2,
+      contents: await readMrpack(v2),
+      manifest,
+      gameDir: game,
+      stagingDir: join(dir, "staging"),
+    });
+    const failure = new Error("could not commit the profile");
+    const options = {
+      plan,
+      gameDir: game,
+      replace: new Set<string>(),
+      backupFile: join(dir, "backup.zip"),
+    };
+    const read = (p: string) => readFile(join(game, p), "utf8");
+    await expect(
+      applyUpdate(deps, {
+        ...options,
+        commit: async () => {
+          expect(await read("config/untouched.json")).toBe("v2");
+          await expect(read("mods/old.jar")).rejects.toMatchObject({
+            code: "ENOENT",
+          });
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
+    expect(await read("config/untouched.json")).toBe("v1");
+    expect(await read("mods/old.jar")).toBe("old");
+    await expect(read("config/new.json")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    await expect(read("mods/sodium-2.jar")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    await expect(applyUpdate(deps, options)).resolves.toMatchObject({
+      updated: 1,
+    });
+  });
+
+  it("refuses a stale preview even if replacement was already selected", async () => {
+    const { deps, v2, manifest } = await setup();
+    const plan = await planUpdate({
+      file: v2,
+      contents: await readMrpack(v2),
+      manifest,
+      gameDir: game,
+      stagingDir: join(dir, "staging"),
+    });
+    const edited = join(game, "config", "edited.json");
+    await writeFile(edited, "edited after preview");
+    await expect(
+      applyUpdate(deps, {
+        plan,
+        gameDir: game,
+        replace: new Set(["config/edited.json"]),
+        backupFile: join(dir, "backup.zip"),
+      }),
+    ).rejects.toMatchObject({ code: "MODPACK_UPDATE_STALE" });
+    expect(await readFile(edited, "utf8")).toBe("edited after preview");
+    expect(await readFile(join(game, "mods", "old.jar"), "utf8")).toBe("old");
+  });
+
   it("replaces the pack's files, keeps the user's, and zips what it replaced", async () => {
     const { deps, v2, manifest } = await setup();
     const plan = await planUpdate({

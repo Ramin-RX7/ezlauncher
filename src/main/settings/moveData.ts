@@ -4,12 +4,13 @@ import {
   lstat,
   mkdir,
   readdir,
+  realpath,
   rename,
   rmdir,
   stat,
   symlink,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { MoveProgress } from "@shared/launcher";
 import { AppError } from "../core/errors";
 import {
@@ -36,6 +37,8 @@ export interface MoveResult {
 export interface MoveOptions {
   onProgress?: (p: MoveProgress) => void;
   signal?: AbortSignal;
+  /** Persist the new path after the copy is complete, before deleting the source. */
+  commit?: (dataDir: string) => Promise<void>;
   /** Copy even on the same drive (tests). */
   forceCopy?: boolean;
 }
@@ -50,7 +53,7 @@ interface Entry {
 
 const inside = (child: string, parent: string) => {
   const rel = relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 };
 
 async function exists(path: string): Promise<boolean> {
@@ -135,13 +138,16 @@ function checkCancelled(signal: AbortSignal | undefined) {
 export async function moveDataDir(
   fromInput: string,
   toInput: string,
-  { onProgress, signal, forceCopy = false }: MoveOptions = {},
+  { onProgress, signal, commit, forceCopy = false }: MoveOptions = {},
 ): Promise<MoveResult> {
   const from = resolve(fromInput);
   const to = resolve(toInput);
   if (!(await exists(from)) || !(await lstat(from)).isDirectory())
     throw new AppError("INVALID_PATH", "The current data folder is missing.");
-  if (inside(to, from) || inside(from, to))
+  const parent = await existingParent(to);
+  const source = await realpath(from);
+  const destination = join(await realpath(parent), relative(parent, to));
+  if (inside(destination, source) || inside(source, destination))
     throw new AppError(
       "INVALID_PATH",
       "Choose a folder that isn't inside the current one (or around it).",
@@ -165,10 +171,9 @@ export async function moveDataDir(
   };
   report("counting");
 
-  // Same drive: one rename, then fix the links.
-  const sameDrive =
-    (await stat(from)).dev === (await stat(await existingParent(to))).dev;
-  if (sameDrive && !forceCopy) {
+  // A move with a persisted destination must keep the source until commit succeeds.
+  const sameDrive = (await stat(from)).dev === (await stat(parent)).dev;
+  if (sameDrive && !forceCopy && !commit) {
     try {
       if (toExisted) await rmdir(to);
       await mkdir(dirname(to), { recursive: true });
@@ -177,7 +182,6 @@ export async function moveDataDir(
       // Another drive after all, or something holds a file open: copy instead.
       const code = (err as NodeJS.ErrnoException).code ?? "";
       if (!["EXDEV", "EPERM", "EBUSY", "EACCES"].includes(code)) throw err;
-      await mkdir(to, { recursive: true });
       return copyAndClean();
     }
     // The data is in the new place now; a link that can't be fixed is only a warning.
@@ -203,8 +207,17 @@ export async function moveDataDir(
     progress.totalBytes = files.reduce((n, e) => n + e.size, 0);
     report("copying");
 
+    let copying = false;
     try {
-      await mkdir(to, { recursive: true });
+      checkCancelled(signal);
+      if (toExisted && (await exists(to))) {
+        if (!(await lstat(to)).isDirectory() || (await readdir(to)).length > 0)
+          throw new AppError("DATA_DIR_NOT_EMPTY", "Choose an empty folder.");
+      } else {
+        await mkdir(dirname(to), { recursive: true });
+        await mkdir(to);
+      }
+      copying = true;
       const copied = new Map<string, string>(); // dev:ino → its copy
       for (const e of entries) {
         checkCancelled(signal);
@@ -232,16 +245,20 @@ export async function moveDataDir(
         if (e.kind === "link")
           await relinkOne(join(from, e.rel), join(to, e.rel), from, to);
       }
+      checkCancelled(signal);
+      report("cleaning");
+      await commit?.(to);
     } catch (err) {
       // Nothing half-moved: the copy goes, the old folder stays as it was.
-      await removeTree(to).catch(() => undefined);
-      if (toExisted)
-        await mkdir(to, { recursive: true }).catch(() => undefined);
+      if (copying) {
+        await removeTree(to).catch(() => undefined);
+        if (toExisted)
+          await mkdir(to, { recursive: true }).catch(() => undefined);
+      }
       throw err;
     }
 
     // Everything is copied: an old folder that can't be fully deleted is only a warning.
-    report("cleaning");
     try {
       await removeTree(from);
       return { warnings: [] };

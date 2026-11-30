@@ -166,13 +166,26 @@ export function createBackupService(deps: BackupServiceDeps) {
     reason: WorldBackup["reason"],
     beforeStart = false,
   ): Promise<BackupResult> {
+    const reservations = runtime.worldBackups;
+    if (!beforeStart)
+      reservations.set(profileId, (reservations.get(profileId) ?? 0) + 1);
     backupsWaiting++;
-    const run = backupQueue.then(() =>
-      doBackups(profileId, worldIds, reason, beforeStart),
-    );
+    const run = backupQueue.then(() => {
+      if (runtime.moving || runtime.isRunning(profileId))
+        throw new AppError(
+          "BUSY",
+          "The world is no longer available for backup.",
+        );
+      return doBackups(profileId, worldIds, reason, beforeStart);
+    });
     backupQueue = run.catch(() => undefined);
     return run.finally(() => {
       backupsWaiting--;
+      if (!beforeStart) {
+        const remaining = (reservations.get(profileId) ?? 1) - 1;
+        if (remaining > 0) reservations.set(profileId, remaining);
+        else reservations.delete(profileId);
+      }
     });
   }
 
@@ -210,6 +223,8 @@ export function createBackupService(deps: BackupServiceDeps) {
         backupDue(current, w.lastBackupAt, moment),
       );
       if (due.length === 0) return undefined;
+      if (runtime.moving || runtime.isRunning(profileId)) return undefined;
+      if (moment === "afterExit" && runtime.isBusy(profileId)) return undefined;
       return runBackups(
         profileId,
         due.map((w) => w.id),

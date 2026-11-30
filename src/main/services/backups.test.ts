@@ -114,6 +114,27 @@ describe("createBackupService", () => {
     expect(made?.created).toEqual(["Survival"]);
   });
 
+  it("reserves the profile while backups are queued and skips after-exit backups during launch", async () => {
+    await world();
+    const { service, runtime } = setup({
+      backupAuto: "launch",
+      backupWhen: "afterExit",
+    });
+    runtime.starting.add("p1:a1");
+    await expect(
+      service.autoBackup("p1", "afterExit"),
+    ).resolves.toBeUndefined();
+    runtime.starting.clear();
+    const first = service.api.backupWorlds("p1");
+    const second = service.api.backupWorlds("p1");
+    await Promise.resolve();
+    expect(runtime.worldBackups.get("p1")).toBe(2);
+    await first;
+    expect(runtime.worldBackups.get("p1")).toBe(1);
+    await second;
+    expect(runtime.worldBackups.has("p1")).toBe(false);
+  });
+
   it("counts and deletes backups of worlds that are gone", async () => {
     await world();
     const { service } = setup();

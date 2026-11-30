@@ -9,6 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   PROFILE_NAME_MAX,
   type ModpackExportOptions,
@@ -341,7 +342,7 @@ export function createModpackService(deps: ModpackServiceDeps) {
 
   return {
     /** A mod pack download, import or update is running. */
-    isBusy: (): boolean => jobs.size > 0,
+    isBusy: (): boolean => jobs.size > 0 || deps.runtime.packUpdating.size > 0,
 
     /** Remove what an interrupted import or update left (at startup). */
     async cleanUp(): Promise<void> {
@@ -618,8 +619,13 @@ export function createModpackService(deps: ModpackServiceDeps) {
       assertSupported(index.requires);
       const profile = await deps.requireProfile(profileId);
       deps.runtime.assertNotRunning(profileId);
-      if (deps.runtime.packUpdating.has(profileId))
-        throw new AppError("BUSY", "This profile is being updated.");
+      if (deps.runtime.moving || deps.runtime.worldBackups.has(profileId))
+        throw new AppError(
+          "BUSY",
+          "Wait for the current profile operation to finish.",
+        );
+      if (updates.get(token) !== update)
+        throw new AppError("MODPACK_GONE", "Check for the update again.");
       const changedPaths = new Set(
         plan.items.filter((i) => i.action === "changed").map((i) => i.path),
       );
@@ -631,21 +637,6 @@ export function createModpackService(deps: ModpackServiceDeps) {
       deps.runtime.packUpdating.add(profileId);
       try {
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-        const result = await track(token, (signal) =>
-          deps.runtime.serialFs(() =>
-            applyUpdate(
-              { paths, downloader },
-              {
-                plan,
-                gameDir: paths.gameDir(profileId),
-                replace,
-                backupFile: paths.modpackBackupFile(profileId, stamp),
-                signal,
-                onProgress: report(token, "download"),
-              },
-            ),
-          ),
-        );
         const remote = update.pending.remote;
         const source = remote
           ? {
@@ -654,15 +645,15 @@ export function createModpackService(deps: ModpackServiceDeps) {
               versionId: remote.versionId,
             }
           : manifest.source;
-        await writeManifest(paths, profileId, {
+        const nextManifest: PackManifest = {
           schema: 1,
           name: index.name,
           versionNumber: index.versionNumber,
           ...(source && { source }),
           files: plan.target,
           skipped: manifest.skipped,
-        });
-        await profiles.setPack(profileId, {
+        };
+        const packPatch = {
           gameVersion: index.requires.gameVersion,
           loader: profileLoader(index.requires),
           modpack: {
@@ -676,18 +667,62 @@ export function createModpackService(deps: ModpackServiceDeps) {
             }),
             ...(source && { versionId: source.versionId }),
           },
-        });
+        };
+        const result = await track(token, (signal) =>
+          deps.runtime.serialFs(async () => {
+            if (
+              !isDeepStrictEqual(await readManifest(paths, profileId), manifest)
+            )
+              throw new AppError(
+                "MODPACK_UPDATE_STALE",
+                "The installed mod pack changed since the preview.",
+              );
+            return applyUpdate(
+              { paths, downloader },
+              {
+                plan,
+                gameDir: paths.gameDir(profileId),
+                replace,
+                backupFile: paths.modpackBackupFile(profileId, stamp),
+                signal,
+                onProgress: report(token, "download"),
+                commit: async () => {
+                  await writeManifest(paths, profileId, nextManifest);
+                  try {
+                    await profiles.setPack(profileId, packPatch);
+                  } catch (err) {
+                    try {
+                      await writeManifest(paths, profileId, manifest);
+                    } catch (rollbackErr) {
+                      throw new AggregateError(
+                        [err, rollbackErr],
+                        "Could not restore the previous modpack manifest.",
+                        { cause: rollbackErr },
+                      );
+                    }
+                    throw err;
+                  }
+                },
+              },
+            );
+          }),
+        );
         log.info(
           `updated ${profileId} to ${index.name} ${index.versionNumber}: +${result.added} ~${result.updated} -${result.removed}`,
         );
         return result;
       } finally {
-        deps.runtime.packUpdating.delete(profileId);
-        await forgetUpdate(token);
-        await deps.sync([profileId]).catch((err: unknown) => {
-          log.warn(`sync after updating ${profileId} failed`, err);
-        });
-        deps.changed();
+        try {
+          await forgetUpdate(token).catch((err: unknown) => {
+            log.warn(`cleanup after updating ${profileId} failed`, err);
+          });
+          await deps.sync([profileId]).catch((err: unknown) => {
+            log.warn(`sync after updating ${profileId} failed`, err);
+          });
+        } finally {
+          deps.runtime.packUpdating.delete(profileId);
+          deps.changed();
+        }
       }
     },
 

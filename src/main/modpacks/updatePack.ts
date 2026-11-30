@@ -1,5 +1,7 @@
-import { lstat, mkdir, rename, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { AppError } from "../core/errors";
+import { renameWithRetry } from "../core/fsAtomic";
 import { writeZip, type ZipSource } from "../core/zipWrite";
 import type { Downloader, DownloadProgress } from "../minecraft/downloader";
 import { safeJoin, type Paths } from "../minecraft/paths";
@@ -42,6 +44,7 @@ export interface UpdatePlan {
   /** Overrides, unpacked in the staging folder. */
   stagingDir: string;
   staged: Set<string>;
+  snapshot: Map<string, string | undefined>;
 }
 
 /** Worlds are never part of an update. */
@@ -50,8 +53,9 @@ const untouchable = (path: string) => /^saves(\/|$)/i.test(path);
 async function diskSha1(path: string): Promise<string | undefined> {
   try {
     if (!(await lstat(path)).isFile()) return "";
-  } catch {
-    return undefined; // not there
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw err;
   }
   return sha1File(path);
 }
@@ -93,8 +97,10 @@ export async function planUpdate({
   }
 
   const items: UpdateItem[] = [];
+  const snapshot = new Map<string, string | undefined>();
   for (const [path, sha1] of Object.entries(target)) {
     const disk = await diskSha1(safeJoin(gameDir, path));
+    snapshot.set(path, disk);
     if (disk === sha1) continue;
     if (disk === undefined) items.push({ path, action: "add" });
     else if (manifest.files[path] === disk)
@@ -104,6 +110,7 @@ export async function planUpdate({
   for (const [path, sha1] of Object.entries(manifest.files)) {
     if (path in target || untouchable(path)) continue;
     const disk = await diskSha1(safeJoin(gameDir, path));
+    snapshot.set(path, disk);
     if (disk === undefined) continue;
     items.push({ path, action: disk === sha1 ? "remove" : "keepRemoved" });
   }
@@ -114,6 +121,7 @@ export async function planUpdate({
     downloads,
     stagingDir,
     staged: new Set(overrides.keys()),
+    snapshot,
   };
 }
 
@@ -138,6 +146,7 @@ export async function applyUpdate(
     backupFile,
     signal,
     onProgress,
+    commit,
   }: {
     plan: UpdatePlan;
     gameDir: string;
@@ -145,6 +154,7 @@ export async function applyUpdate(
     backupFile: string;
     signal?: AbortSignal;
     onProgress?: (p: DownloadProgress) => void;
+    commit?: () => Promise<void>;
   },
 ): Promise<ApplyResult> {
   const write = plan.items.filter(
@@ -154,19 +164,29 @@ export async function applyUpdate(
       (i.action === "changed" && replace.has(i.path)),
   );
   const remove = plan.items.filter((i) => i.action === "remove");
+  const affected = [...write, ...remove];
+  const checkFile = async (path: string) => {
+    if ((await diskSha1(safeJoin(gameDir, path))) !== plan.snapshot.get(path))
+      throw new AppError(
+        "MODPACK_UPDATE_STALE",
+        "The profile changed since the update preview.",
+      );
+  };
+  for (const path of plan.snapshot.keys()) await checkFile(path);
 
   // What will be lost, zipped first.
   const old: ZipSource[] = [];
-  for (const i of [...write, ...remove]) {
-    if (i.action === "add") continue;
+  for (const i of affected) {
+    const hash = plan.snapshot.get(i.path);
+    if (hash === "")
+      throw new AppError(
+        "MODPACK_UPDATE_CONFLICT",
+        `A pack file is blocked by an existing folder or link: ${i.path}`,
+      );
+    if (hash === undefined) continue;
     const path = safeJoin(gameDir, i.path);
-    try {
-      const info = await lstat(path);
-      if (info.isFile())
-        old.push({ name: i.path, path, mtimeMs: info.mtimeMs });
-    } catch {
-      // gone meanwhile
-    }
+    const info = await lstat(path);
+    old.push({ name: i.path, path, mtimeMs: info.mtimeMs });
   }
   let backup: string | undefined;
   if (old.length > 0) {
@@ -177,17 +197,70 @@ export async function applyUpdate(
   const downloads = write
     .map((i) => plan.downloads.get(i.path))
     .filter((f): f is PackFile => f !== undefined);
-  await installPackFiles(deps, gameDir, downloads, {
-    ...(signal && { signal }),
-    ...(onProgress && { onProgress }),
-  });
-  for (const i of write) {
-    if (!plan.staged.has(i.path)) continue;
-    const dest = safeJoin(gameDir, i.path);
-    await mkdir(dirname(dest), { recursive: true });
-    await rename(join(plan.stagingDir, ...i.path.split("/")), dest);
+  await mkdir(dirname(gameDir), { recursive: true });
+  const transaction = await mkdtemp(join(dirname(gameDir), ".pack-update-"));
+  const incoming = join(transaction, "new");
+  const previous = join(transaction, "old");
+  const changes: { dest: string; saved?: string; installed?: boolean }[] = [];
+  let keepRecovery = false;
+  try {
+    await installPackFiles(deps, incoming, downloads, {
+      ...(signal && { signal }),
+      ...(onProgress && { onProgress }),
+    });
+    for (const i of write) {
+      if (!plan.staged.has(i.path)) continue;
+      const dest = safeJoin(incoming, i.path);
+      await mkdir(dirname(dest), { recursive: true });
+      await copyFile(safeJoin(plan.stagingDir, i.path), dest);
+    }
+
+    for (const path of plan.snapshot.keys()) await checkFile(path);
+    for (const [index, i] of affected.entries()) {
+      if (signal?.aborted) throw new AppError("CANCELLED", "Update cancelled.");
+      const dest = safeJoin(gameDir, i.path);
+      const entry: (typeof changes)[number] = { dest };
+      changes.push(entry);
+      await checkFile(i.path);
+      if (plan.snapshot.get(i.path) !== undefined) {
+        const saved = safeJoin(previous, i.path);
+        await mkdir(dirname(saved), { recursive: true });
+        await renameWithRetry(dest, saved);
+        entry.saved = saved;
+      }
+      if (index < write.length) {
+        await mkdir(dirname(dest), { recursive: true });
+        await renameWithRetry(safeJoin(incoming, i.path), dest);
+        entry.installed = true;
+      }
+    }
+    if (signal?.aborted) throw new AppError("CANCELLED", "Update cancelled.");
+    await commit?.();
+  } catch (err) {
+    const rollbackErrors: unknown[] = [];
+    for (const { dest, installed, saved } of changes.reverse()) {
+      try {
+        if (saved) await renameWithRetry(saved, dest);
+        else if (installed) await rm(dest);
+      } catch (rollbackErr) {
+        rollbackErrors.push(rollbackErr);
+      }
+    }
+    if (rollbackErrors.length > 0) {
+      keepRecovery = true;
+      throw new AggregateError(
+        [err, ...rollbackErrors],
+        `Modpack rollback failed. Recovery files: ${transaction}`,
+        { cause: err },
+      );
+    }
+    throw err;
+  } finally {
+    if (!keepRecovery)
+      await rm(transaction, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
   }
-  for (const i of remove) await rm(safeJoin(gameDir, i.path), { force: true });
 
   return {
     added: write.filter((i) => i.action === "add").length,

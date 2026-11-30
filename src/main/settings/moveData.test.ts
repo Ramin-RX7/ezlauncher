@@ -90,6 +90,31 @@ describe("moveDataDir", () => {
     await expectMoved(to);
   });
 
+  it("keeps the original data when persisting the new location fails", async () => {
+    const to = join(root, "new");
+    const oldSave = join(from, "profiles", "p1", "saves", "w1");
+    const newSave = join(to, "profiles", "p1", "saves", "w1");
+    const failure = new Error("could not save bootstrap");
+    await expect(
+      moveDataDir(from, to, {
+        commit: async (target) => {
+          expect(target).toBe(to);
+          expect(await readFile(join(newSave, "level.dat"), "utf8")).toBe(
+            "world",
+          );
+          expect(await readFile(join(oldSave, "level.dat"), "utf8")).toBe(
+            "world",
+          );
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
+    await expect(stat(to)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(oldSave, "level.dat"), "utf8")).toBe("world");
+    await moveDataDir(from, to, { commit: () => Promise.resolve() });
+    await expectMoved(to);
+  });
+
   it("refuses a folder that isn't empty, or one inside the other", async () => {
     const full = join(root, "full");
     await mkdir(full);

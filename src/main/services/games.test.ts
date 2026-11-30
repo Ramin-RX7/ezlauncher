@@ -160,6 +160,20 @@ function setup({ errors = 0 } = {}) {
 }
 
 describe("createGameService", () => {
+  it("refuses to launch while a manual or after-exit backup has reserved the profile", async () => {
+    const { service, runtime, launchGame } = setup();
+    const request = { profileId: "p1", accountId: "a1" };
+    runtime.worldBackups.set("p1", 1);
+    await expect(service.api.launch(request)).rejects.toMatchObject({
+      code: "BUSY",
+    });
+    expect(launchGame).not.toHaveBeenCalled();
+    runtime.worldBackups.delete("p1");
+    await expect(service.api.launch(request)).resolves.toMatchObject({
+      status: "started",
+    });
+  });
+
   it("starts a game, and on its exit records play time, syncs and backs up", async () => {
     const { service, runtime, events, exits, touchLastPlayed } = setup();
     const result = await service.api.launch({

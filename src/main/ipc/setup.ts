@@ -62,6 +62,7 @@ export function registerSetupIpc(): void {
     try {
       const { warnings } = await moveDataDir(from, dir, {
         signal: moving.signal,
+        commit: writeDataDir,
         onProgress: (p) => {
           broadcast("setup:moveProgress", p);
         },
@@ -74,7 +75,6 @@ export function registerSetupIpc(): void {
     } finally {
       moving = undefined;
     }
-    await writeDataDir(dir);
     app.relaunch();
     app.exit(0);
   });

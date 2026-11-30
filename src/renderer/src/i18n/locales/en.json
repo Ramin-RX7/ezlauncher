@@ -304,6 +304,8 @@
     "MODPACK_FORMAT_UNSUPPORTED": "This mod pack uses a format version this launcher doesn't know.",
     "MODPACK_TOO_BIG": "This mod pack is too big to unpack.",
     "MODPACK_GONE": "That mod pack was put away. Open it again.",
+    "MODPACK_UPDATE_STALE": "This profile changed since the preview. Check for the update again.",
+    "MODPACK_UPDATE_CONFLICT": "A folder or link is blocking a file the mod pack needs.",
     "MODPACK_NO_SOURCE": "This profile's mod pack didn't come from a site. Update it from a file instead.",
     "MODPACK_NO_MANIFEST": "This profile doesn't come from a mod pack.",
     "MODPACK_LOADER_UNKNOWN": "The profile's loader build isn't known yet. Play it once, or pin a build in its settings.",

@@ -13,6 +13,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Creating the first profile no longer returns to the profile creation form while the profile list refreshes
+- Failed mod pack updates restore the previous pack files and version information
+- Mod pack updates require a fresh preview if the pack's files change after you review the update
+- Moving the data folder keeps the original data until the launcher saves the new location. Moves on the same drive also need enough free space for a temporary second copy
+- The launcher blocks Play while a world backup for that profile is queued or running, so Minecraft cannot modify saves during the backup
 
 ## [0.4.0] - 2026-11-05
 

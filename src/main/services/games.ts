@@ -369,9 +369,6 @@ export function createGameService(deps: GameServiceDeps) {
       problems = "check",
     }: LaunchRequest): Promise<LaunchResult> {
       let profile = await requireProfile(profileId);
-      if (runtime.moving)
-        throw new AppError("BUSY", "The data folder is being moved.");
-      const target = await checkQuickPlay(profile.id, quickPlay);
       const account =
         typeof accountId === "string"
           ? await accounts.get(accountId)
@@ -380,9 +377,20 @@ export function createGameService(deps: GameServiceDeps) {
         throw new AppError("NO_ACCOUNT", "Choose an account first.");
       // Several games of one profile are fine, each with its own account.
       assertAccountFree(profile.id, account);
+      if (
+        runtime.moving ||
+        runtime.packUpdating.has(profile.id) ||
+        runtime.worldBackups.has(profile.id) ||
+        runtime.isStarting(profile.id)
+      )
+        throw new AppError(
+          "BUSY",
+          "Wait for the current profile operation to finish.",
+        );
       const startKey = `${profile.id}:${account.id}`;
       starting.add(startKey);
       try {
+        const target = await checkQuickPlay(profile.id, quickPlay);
         const identity = await getProvider(
           account.providerId,
         ).getLaunchIdentity(account);

@@ -79,7 +79,10 @@ export function UpdateModpackDialog({
       setProgress(undefined);
     },
     onSuccess: (result) => {
-      if (result) setPlan(result);
+      if (result) {
+        setReplace(new Set());
+        setPlan(result);
+      }
     },
   });
   const apply = useMutation({
@@ -87,6 +90,10 @@ export function UpdateModpackDialog({
       invoke("modpacks:applyUpdate", { token, replace: [...replace] }),
     onMutate: () => {
       setProgress(undefined);
+    },
+    onError: (error) => {
+      const code = (error as { code?: string }).code;
+      if (code !== "BUSY" && code !== "GAME_RUNNING") setPlan(undefined);
     },
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: keys.profiles });

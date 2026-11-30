@@ -574,7 +574,8 @@ export function createLauncherService(dataDir: string, logger: Logger) {
         queue.isAnyBusy() ||
         modService.isBusy() ||
         java.isBusy() ||
-        backups.isBusy()
+        backups.isBusy() ||
+        modpacks.isBusy()
       )
         throw new AppError(
           "BUSY",
