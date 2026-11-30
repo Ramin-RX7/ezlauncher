@@ -7,6 +7,7 @@ import {
   within,
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
+import type { ProfileInfo } from "@shared/launcher";
 import { App } from "../App";
 import { createQueryClient } from "../lib/queryClient";
 import {
@@ -172,6 +173,55 @@ describe("App", () => {
       await screen.findByRole("heading", { name: "Create profile" }),
     ).toBeInTheDocument();
     expect(await screen.findByText(/Version list from/)).toBeInTheDocument();
+  });
+
+  it("stays on Home after creating the first profile while the list refreshes", async () => {
+    let profileListCalls = 0;
+    let finishProfileRefresh: (profiles: ProfileInfo[]) => void = () => {};
+    const created = profile({ name: "First profile", loader: null });
+    const api = mockApi({
+      "setup:getState": () => ({ dataDir: "/data", suggestedDir: "/data" }),
+      "profiles:list": () => {
+        profileListCalls += 1;
+        if (profileListCalls === 1) return [];
+        return new Promise<ProfileInfo[]>((resolve) => {
+          finishProfileRefresh = resolve;
+        });
+      },
+      "profiles:create": () => created,
+      "worlds:orphans": () => [],
+      "loaders:list": () => loaders,
+      "versions:list": () => versionList,
+      "account:list": () => [],
+      "settings:get": () => settings(),
+      "settings:update": (patch) => settings({ ...(patch as object) }),
+      "game:running": () => [],
+    });
+    render(<App queryClient={createQueryClient()} />);
+
+    await screen.findByRole("heading", { name: "Create profile" });
+    fireEvent.change(screen.getByLabelText("Name"), {
+      target: { value: "First profile" },
+    });
+    fireEvent.click(await screen.findByText("1.18.2"));
+    fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
+
+    await waitFor(() => {
+      expect(api.invoke).toHaveBeenCalledWith(
+        "profiles:create",
+        expect.objectContaining({ name: "First profile" }),
+      );
+      expect(profileListCalls).toBe(2);
+      expect(window.location.hash).toBe("#/");
+      expect(
+        screen.queryByRole("heading", { name: "Create profile" }),
+      ).not.toBeInTheDocument();
+    });
+
+    finishProfileRefresh([created]);
+    expect(
+      await screen.findByRole("option", { name: /First profile/ }),
+    ).toBeInTheDocument();
   });
 
   it("shows a profile when its desktop shortcut is opened, with Play, worlds and servers", async () => {

@@ -67,9 +67,13 @@ export function HomePage() {
 
   // First start (or every profile deleted): go straight to creating one.
   useEffect(() => {
-    if (profiles.isSuccess && profiles.data.length === 0)
+    if (
+      profiles.isSuccess &&
+      !profiles.isFetching &&
+      profiles.data.length === 0
+    )
       void navigate("/profiles/new", { replace: true });
-  }, [profiles.isSuccess, profiles.data, navigate]);
+  }, [profiles.isSuccess, profiles.isFetching, profiles.data, navigate]);
 
   const loaderNames = useMemo(
     () =>
